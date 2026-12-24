@@ -1,9 +1,3 @@
-# Build artifacts (root + workspace members, criterion reports inside)
 target/
-
-# install.sh backups
 *.bak
 *.dnsec.bak
-
-# Criterion / profiler scratch
-*.profraw
