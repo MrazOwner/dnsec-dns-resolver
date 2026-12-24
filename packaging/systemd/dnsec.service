@@ -1,0 +1,49 @@
+[Unit]
+Description=dnsec DNS resolver with DNSSEC validation, caching and blocking
+Documentation=file:/usr/share/doc/dnsec/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# Switch to Type=notify once the server loop integrates sd_notify
+# (READY=1 after listeners bind); until then simple keeps restarts sane.
+Type=simple
+ExecStart=/usr/bin/dnsec run --config /etc/dnsec/dnsec.toml
+ExecReload=/bin/kill -HUP $MAINPID
+# NSS module policy when the resolver cannot answer: defer to the system
+# resolver instead of failing name resolution for the whole host.
+Environment=DNSEC_NSS_FALLBACK=system
+Restart=on-failure
+RestartSec=2
+
+# Bind privileged DNS ports (53) without full root.
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+
+# Filesystem isolation. The UDS lives under /run/dnsec, which systemd
+# provides as a tmpfs; everything else is read-only.
+ProtectSystem=strict
+ReadWritePaths=/run/dnsec
+PrivateTmp=yes
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+NoNewPrivileges=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+
+# Drop to an unprivileged user; /run/dnsec must be writable by it
+# (RuntimeDirectory=dnsec below handles ownership).
+User=dnsec
+Group=dnsec
+RuntimeDirectory=dnsec
+RuntimeDirectoryMode=0755
+
+[Install]
+WantedBy=multi-user.target

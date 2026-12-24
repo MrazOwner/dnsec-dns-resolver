@@ -1,0 +1,33 @@
+{
+  "server": {
+    "listen_udp": ["127.0.0.1:53"],
+    "listen_tcp": ["127.0.0.1:53"],
+    "uds": "/run/dnsec/dnsec.sock",
+    "edns_buffer_size": 1232,
+    "tcp_idle_timeout_secs": 30,
+    "manager_timeout_secs": 5
+  },
+  "cache": {
+    "enabled": true,
+    "max_entries": 10000,
+    "min_ttl": 30,
+    "max_ttl": 3600,
+    "negative_ttl": 60,
+    "serve_stale": false
+  },
+  "upstream": [
+    { "name": "cloudflare", "url": "udp://1.1.1.1:53", "weight": 2 },
+    { "name": "google-doh", "url": "https://dns.google/dns-query", "weight": 1 }
+  ],
+  "security": {
+    "rate_limit_rps": 20,
+    "rate_limit_burst": 40,
+    "spoof_protection": true,
+    "dnssec": { "enabled": false }
+  },
+  "block": [
+    { "domain": "ads.example.com", "action": "nxdomain" },
+    { "domain": "tracker.example.org", "action": "customip", "ip": "0.0.0.0" }
+  ],
+  "logging": { "level": "info" }
+}

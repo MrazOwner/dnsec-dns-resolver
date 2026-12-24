@@ -1,0 +1,15 @@
+[package]
+name = "nss"
+version = "0.1.0"
+edition = "2021"
+description = "glibc NSS module resolving names through the dnsec daemon over UDS"
+license = "MIT"
+
+[lib]
+name = "nss_dnsec"
+crate-type = ["cdylib"]
+
+[dependencies]
+client = { path = "../client" }
+dnsec = { path = ".." }
+libc = "0.2"

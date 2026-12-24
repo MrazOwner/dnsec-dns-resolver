@@ -1,0 +1,60 @@
+# dnsec example configuration (TOML).
+#
+# The same document is available as JSON in dnsec.example.json. The format
+# is selected by file extension (.toml / .json); files with other extensions
+# are parsed as TOML unless the content starts with '{'.
+
+[server]
+listen_udp = ["127.0.0.1:53"]
+listen_tcp = ["127.0.0.1:53"]
+uds = "/run/dnsec/dnsec.sock"
+edns_buffer_size = 1232
+tcp_idle_timeout_secs = 30
+# Total deadline for one upstream walk (all upstreams + retries + TCP fallbacks).
+manager_timeout_secs = 5
+
+[cache]
+enabled = true
+max_entries = 10000
+min_ttl = 30
+max_ttl = 3600
+negative_ttl = 60
+serve_stale = false
+
+[[upstream]]
+name = "cloudflare"
+url = "udp://1.1.1.1:53"
+weight = 2
+
+[[upstream]]
+name = "google-doh"
+url = "https://dns.google/dns-query"
+weight = 1
+# pin = "<hex-or-base64 SHA-256 certificate pin>"
+
+[security]
+rate_limit_rps = 20
+rate_limit_burst = 40
+spoof_protection = true
+
+[security.dnssec]
+enabled = false
+# Optional custom trust anchors (replaces the system root):
+# [[security.dnssec.anchors]]
+# domain = "."
+# flags = 257
+# protocol = 3
+# algorithm = 8
+# public_key = "<base64 DNSKEY>"
+
+[[block]]
+domain = "ads.example.com"
+action = "nxdomain"
+
+[[block]]
+domain = "tracker.example.org"
+action = "customip"
+ip = "0.0.0.0"
+
+[logging]
+level = "info"

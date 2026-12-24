@@ -1,0 +1,29 @@
+{
+  "server": {
+    "listen_udp": ["127.0.0.1:53", "[::1]:53"],
+    "listen_tcp": ["127.0.0.1:53", "[::1]:53"],
+    "uds": "/run/dnsec/dnsec.sock"
+  },
+  "cache": {
+    "enabled": true,
+    "max_entries": 10000,
+    "min_ttl": 30,
+    "max_ttl": 3600,
+    "negative_ttl": 60,
+    "serve_stale": true
+  },
+  "upstream": [
+    { "name": "quad9-doh", "url": "https://dns.quad9.net/dns-query", "weight": 3 },
+    { "name": "quad9-dot", "url": "tls://dns.quad9.net:853", "weight": 2 },
+    { "name": "quad9-udp", "url": "udp://9.9.9.9:53", "weight": 1 },
+    { "name": "quad9-udp-backup", "url": "udp://149.112.112.112:53", "weight": 1 }
+  ],
+  "security": {
+    "rate_limit_rps": 0,
+    "rate_limit_burst": 0,
+    "spoof_protection": true,
+    "dnssec": { "enabled": false }
+  },
+  "block": [],
+  "logging": { "level": "info" }
+}
