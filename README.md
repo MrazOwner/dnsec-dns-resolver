@@ -98,7 +98,7 @@ Reproduce with `cargo bench` (~80 s).
 2. **Clone**:
 
    ```sh
-   git clone https://github.com/<your-user>/dnsec.git && cd dnsec
+   git clone https://github.com/MrazOwner/dnsec-dns-resolver.git && cd dnsec
    ```
 
 3. **Build**: `cargo build --release` (binary at `target/release/dnsec`).
