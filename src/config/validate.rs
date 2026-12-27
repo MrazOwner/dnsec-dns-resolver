@@ -358,6 +358,22 @@ mod tests {
     }
 
     #[test]
+    fn parses_quic_url() {
+        let e = Endpoint::parse("quic://9.9.9.9:853").unwrap();
+        assert_eq!(e.protocol, Protocol::Quic);
+        assert_eq!(e.host, "9.9.9.9");
+        assert_eq!(e.port, 853);
+
+        let implicit = Endpoint::parse("quic://9.9.9.9").unwrap();
+        assert_eq!(implicit.port, 853);
+
+        let h3 = Endpoint::parse("h3://dns.quad9.net").unwrap();
+        assert_eq!(h3.protocol, Protocol::Quic);
+        assert_eq!(h3.host, "dns.quad9.net");
+        assert_eq!(h3.port, 853);
+    }
+
+    #[test]
     fn rejects_bad_urls() {
         assert!(Endpoint::parse("1.1.1.1:53").is_err());
         assert!(Endpoint::parse("udp://").is_err());

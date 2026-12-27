@@ -1,0 +1,69 @@
+#!/bin/sh
+#
+# dnsec DNS resolver — SysV init script (installed by install.sh).
+# Paths below are patched at install time (@BIN@ / @CONFIG@ placeholders).
+#
+### BEGIN INIT INFO
+# Provides:          dnsec
+# Required-Start:    $network $remote_fs
+# Required-Stop:     $remote_fs
+# Default-Start:     2 3 4 5
+# Default-Stop:      0 1 6
+# Short-Description: dnsec DNS resolver
+# Description:       dnsec DNS resolver with DNSSEC validation, caching and blocking
+### END INIT INFO
+
+DAEMON="@BIN@"
+CONFIG="@CONFIG@"
+NAME="dnsec"
+PIDFILE="/run/dnsec.pid"
+SVC_USER="dnsec"
+
+[ -x "$DAEMON" ] || exit 0
+
+# NSS module policy when the resolver cannot answer: defer to the system
+# resolver instead of failing name resolution for the host.
+export DNSEC_NSS_FALLBACK=system
+
+do_start() {
+	mkdir -p /run/dnsec
+	chown "$SVC_USER:$SVC_USER" /run/dnsec 2>/dev/null || true
+	chmod 0755 /run/dnsec
+	start-stop-daemon --start --background --make-pidfile \
+		--pidfile "$PIDFILE" --chuid "$SVC_USER:$SVC_USER" \
+		--exec "$DAEMON" -- run --config "$CONFIG"
+}
+
+do_stop() {
+	start-stop-daemon --stop --pidfile "$PIDFILE" --retry 10 --oknodo
+	rm -f "$PIDFILE"
+}
+
+case "$1" in
+	start)
+		echo "Starting $NAME..."
+		do_start
+		;;
+	stop)
+		echo "Stopping $NAME..."
+		do_stop
+		;;
+	restart|force-reload)
+		do_stop
+		do_start
+		;;
+	status)
+		if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
+			echo "$NAME is running (pid $(cat "$PIDFILE"))"
+		else
+			echo "$NAME is not running"
+			exit 3
+		fi
+		;;
+	*)
+		echo "Usage: $0 {start|stop|restart|status}"
+		exit 1
+		;;
+esac
+
+exit 0

@@ -1,0 +1,17 @@
+#!/bin/sh
+# dnsec DNS resolver — runit run script (installed by install.sh).
+# runit keeps this script in the foreground; logs go to ../log via svlogd.
+# Paths below are patched at install time (@BIN@ / @CONFIG@ placeholders).
+
+set -e
+
+# NSS module policy when the resolver cannot answer: defer to the system
+# resolver instead of failing name resolution for the host.
+export DNSEC_NSS_FALLBACK=system
+
+# UDS directory expected by the daemon; best-effort ownership drop.
+mkdir -p /run/dnsec 2>/dev/null || true
+chown dnsec:dnsec /run/dnsec 2>/dev/null || true
+chmod 0755 /run/dnsec 2>/dev/null || true
+
+exec @BIN@ run --config @CONFIG@

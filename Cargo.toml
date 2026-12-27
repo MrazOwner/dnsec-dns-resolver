@@ -28,6 +28,7 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 webpki-roots = "1"
 ring = "0.17"
 rustls-pki-types = "1"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "ring", "rustls-ring"] }
 base64 = "0.22"
 h2 = "0.4"
 http = "1"

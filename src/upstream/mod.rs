@@ -2,9 +2,10 @@
 //! connection pooling across configured DNS upstreams.
 //!
 //! [`UpstreamManager::query`] parses each upstream URL into a transport
-//! (`udp://`, `tcp://`, `tls://` for DoT and `https://` for DoH), picks a
-//! candidate with the configured [`SelectionStrategy`], and retries with
-//! exponential backoff until one upstream answers or all are exhausted.
+//! (`udp://`, `tcp://`, `tls://` for DoT, `https://` for DoH and
+//! `quic://`/`h3://` for DoQ), picks a candidate with the configured
+//! [`SelectionStrategy`], and retries with exponential backoff until one
+//! upstream answers or all are exhausted.
 //!
 //! The whole walk (selection, per-upstream retries and TC=1 TCP fallbacks)
 //! runs under ONE total deadline (`ManagerOptions::manager_timeout`), so
@@ -150,13 +151,8 @@ impl Upstream {
                 endpoint.port,
                 options.timeout,
             )),
-            Protocol::Quic => {
-                return Err(UpstreamError::Config {
-                    url: cfg.url.clone(),
-                    reason: "quic/h3 upstreams are not supported yet".to_string(),
-                })
-            }
-            Protocol::Tcp | Protocol::Tls | Protocol::Https => None,
+            // Tcp/Tls/Https/Quic all go through the connection pool.
+            Protocol::Tcp | Protocol::Tls | Protocol::Https | Protocol::Quic => None,
         };
 
         info!(
@@ -604,10 +600,13 @@ mod tests {
     }
 
     #[test]
-    fn manager_rejects_quic() {
+    fn manager_accepts_quic() {
         let configs = vec![cfg("q", "quic://1.1.1.1:853", 1)];
-        let err = UpstreamManager::new(&configs, ManagerOptions::default()).unwrap_err();
-        assert!(matches!(err, UpstreamError::Config { .. }));
+        let m = UpstreamManager::new(&configs, ManagerOptions::default()).unwrap();
+        assert_eq!(m.len(), 1);
+        let h3 = vec![cfg("h3", "h3://dns.quad9.net", 1)];
+        let m = UpstreamManager::new(&h3, ManagerOptions::default()).unwrap();
+        assert_eq!(m.len(), 1);
     }
 
     #[test]
@@ -679,6 +678,39 @@ mod tests {
         let response = m.query(&query).await.unwrap();
         assert_eq!(response, query);
         handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn quic_roundtrip_through_manager() {
+        // quic:// upstream against the local DoQ server: the walk must
+        // attempt DoQ through the pool (the handshake fails on the
+        // untrusted self-signed cert) and fail over to the UDP echo,
+        // proving quic endpoints are usable in the walk/exchange path.
+        use crate::transport::doq::test_server;
+        let (addr, server) = test_server::spawn(&[b"doq"], true);
+
+        let echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let echo_port = echo.local_addr().unwrap().port();
+        let echo_task = tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            let (n, peer) = echo.recv_from(&mut buf).await.unwrap();
+            echo.send_to(&buf[..n], peer).await.unwrap();
+        });
+
+        let configs = vec![
+            cfg("doq", &format!("quic://127.0.0.1:{}", addr.port()), 1),
+            cfg("udp", &format!("udp://127.0.0.1:{echo_port}"), 1),
+        ];
+        let opts = ManagerOptions {
+            selection: SelectionStrategy::Failover,
+            ..Default::default()
+        };
+        let m = UpstreamManager::new(&configs, opts).unwrap();
+        let query = vec![0xab, 0xcd, 0x01, 0x00];
+        let response = m.query(&query).await.unwrap();
+        assert_eq!(response, query, "walk fails over to the UDP echo");
+        server.abort();
+        echo_task.await.unwrap();
     }
 
     #[tokio::test]

@@ -3,7 +3,7 @@
 dnsec is a fast, configurable, Linux-only DNS resolver written in Rust. It
 replaces systemd-resolved, dnsmasq or unbound as the system resolver: it listens
 on UDP/TCP port 53 and a Unix domain socket, forwards queries to weighted
-multi-protocol upstreams (plain UDP, TCP, DoT, DoH), answers from a 32-shard LRU
+multi-protocol upstreams (plain UDP, TCP, DoT, DoH, DoQ), answers from a 32-shard LRU
 cache, optionally validates DNSSEC, applies blocklist rules, and ships an NSS
 module so `getaddrinfo()` goes through dnsec.
 
@@ -12,8 +12,8 @@ module so `getaddrinfo()` goes through dnsec.
 What dnsec does differently from the popular resolvers:
 
 - **Single static Rust binary** — no plugin chains, no web UI, no runtime
-  dependencies beyond glibc/systemd.
-- **Weighted upstream failover** across `udp`/`tcp`/`tls`/`https` endpoints
+  dependencies beyond glibc.
+- **Weighted upstream failover** across `udp`/`tcp`/`tls`/`https`/`quic` endpoints
   with a circuit breaker and health decay, bounded by a per-query deadline
   (`manager_timeout_secs`).
 - **TC=1 triggers TCP retry even for DoH/DoT upstreams** — a truncated
@@ -35,7 +35,7 @@ How it compares:
 | Project | Difference from dnsec |
 |---|---|
 | systemd-resolved | Stub listener only; no blocklist, no weighted multi-upstream failover |
-| dnscrypt-proxy | Client-side proxy focused on DNSCrypt/QUIC; dnsec has no DNSCrypt and no QUIC yet |
+| dnscrypt-proxy | Client-side proxy focused on DNSCrypt/QUIC; dnsec speaks DoQ (QUIC) upstreams but has no DNSCrypt |
 | Unbound / BIND | Far heavier stacks; different config model; dnsec is a single binary |
 | dnsmasq | No DoH/DoT upstream support |
 | AdGuard Home | Web UI, Go-based, network-wide filtering focus |
@@ -43,7 +43,7 @@ How it compares:
 | CoreDNS | Plugin framework aimed at Kubernetes service discovery |
 
 Linux-only: dnsec requires `setcap` for port 53, `nsswitch.conf`
-integration, systemd unit hardening and `/run/dnsec` for the Unix socket.
+integration, init-unit hardening (systemd/OpenRC/runit/SysV) and `/run/dnsec` for the Unix socket.
 There are no Windows or macOS builds.
 
 ## Benchmarks
@@ -94,7 +94,8 @@ Reproduce with `cargo bench` (~80 s).
 
 ## Installation
 
-1. **Prerequisites**: Rust toolchain (`cargo`), systemd, root for install.
+1. **Prerequisites**: Rust toolchain (`cargo`), a supported init system
+   (systemd, OpenRC, runit or SysV), root for install.
 2. **Clone**:
 
    ```sh
@@ -108,6 +109,7 @@ Reproduce with `cargo bench` (~80 s).
    | Flag          | Effect                                                        |
    |---------------|---------------------------------------------------------------|
    | `--config`    | Source config (default `./dnsec.json`)                        |
+   | `--init`      | Init system to manage: `systemd`, `openrc`, `runit`, `sysv` or `none` (auto-detected by default) |
    | `--prefix`    | Install prefix (default `/usr/local`)                         |
    | `--uninstall` | Remove dnsec and restore system resolver settings             |
    | `--dry-run`   | Print planned actions, execute nothing                        |
@@ -128,16 +130,19 @@ Reproduce with `cargo bench` (~80 s).
    6. Creates the system `dnsec` user; installs the binary with
       `setcap cap_net_bind_service=+ep`; copies config to
       `/etc/dnsec/dnsec.json`.
-   7. Installs the systemd unit `/etc/systemd/system/dnsec.service`
-      (hardened: `ProtectSystem=strict`, `RuntimeDirectory=dnsec`,
-      `CapabilityBoundingSet=CAP_NET_BIND_SERVICE`, `NoNewPrivileges=yes`).
+   7. Installs the service unit for the init system (auto-detected or forced
+      with `--init`): systemd `/etc/systemd/system/dnsec.service` (hardened:
+      `ProtectSystem=strict`, `RuntimeDirectory=dnsec`,
+      `CapabilityBoundingSet=CAP_NET_BIND_SERVICE`, `NoNewPrivileges=yes`),
+      an OpenRC runscript, a runit run script or a SysV init.d script.
    8. Installs the NSS lib to the multiarch libdir as `libnss_dnsec.so.2`
       and runs `ldconfig`.
-   9. Enables and starts `dnsec`; verifies with `systemctl is-active`,
-       `dnsec query example.com A`, `dig @127.0.0.1` and `dnsec stats`.
+   9. Enables and starts `dnsec` via the init system's service manager;
+      verifies with a service status check, `dnsec query example.com A`,
+      `dig @127.0.0.1` and `dnsec stats`.
 6. **Uninstall**: `sudo ./install.sh --uninstall` restores the nsswitch and
-   resolv.conf backups, unmasks systemd-resolved, and removes the unit,
-   binary and NSS libs.
+   resolv.conf backups, unmasks systemd-resolved, and removes the service
+   unit/script, binary and NSS libs.
 7. **Manual run without install**: `dnsec run --config dnsec.json` (needs
    `cap_net_bind_service` or a port > 1024).
 
@@ -177,11 +182,12 @@ rejected while the current config keeps serving.
 | Field    | Type   | Default | Purpose                                        |
 |----------|--------|---------|------------------------------------------------|
 | `name`   | string | — (required, unique) | Label for logs and metrics    |
-| `url`    | string | — (required) | `udp://`, `tcp://`, `tls://` (DoT) or `https://` (DoH); `quic`/`h3` schemes parse but are rejected — not supported yet |
+| `url`    | string | — (required) | `udp://`, `tcp://`, `tls://` (DoT), `https://` (DoH) or `quic://`/`h3://` (DoQ, e.g. `quic://dns.quad9.net`) |
 | `weight` | u32    | `1`     | Relative weight for load balancing + failover  |
-| `pin`    | string | unset   | Optional SHA-256 cert pin (hex or base64) for tls/https upstreams |
+| `pin`    | string | unset   | Optional SHA-256 cert pin (hex or base64) for tls/https/quic upstreams |
 
-Default ports: udp/tcp `53`, tls `853`, https `443`.
+Default ports: udp/tcp `53`, tls `853`, quic `853`, https `443`. DoQ uses
+ALPN `doq` (RFC 9250); `h3://` is an alias of `quic://`.
 
 ### `[security]`
 
@@ -328,7 +334,7 @@ Query path:
 ```text
 client ──► listener ──► handler ──► upstream manager ──► transport ──► dnssec
 (UDP/TCP      (anti-spoof   (weighted picker,   (UDP, TCP,       (ring,
- :53, UDS     echo check,   circuit breaker,     DoT TLS,         NSEC/
+ :53, UDS     echo check,   circuit breaker,     DoT TLS, DoQ,    NSEC/
  NDJSON,      rate limiter, health decay,        HTTP/1.1+2)     NSEC3)
  NSS)         cache lookup       │                    │
               per plane) ◄── response re-serialize ◄──┘
@@ -342,7 +348,7 @@ Modules:
 |---------------------------------|--------------------------------------------------------|
 | `wire`                          | RFC 1035/6891/9460 codec, compression pointers, HTTPS/SVCB records |
 | `cache`                         | 32 shards, LRU eviction, transport-plane keys, TTL clamps (`CachePolicy`) |
-| `transport/{udp,tcp,dot,doh}`   | UDP, TCP, DoT (TLS) and DoH (HTTP/1.1+2) wire transports |
+| `transport/{udp,tcp,dot,doh,doq}` | UDP, TCP, DoT (TLS), DoH (HTTP/1.1+2) and DoQ (QUIC, quinn client) wire transports |
 | `upstream`                      | Weighted failover, circuit breaker, health decay, TC=1 → TCP retry |
 | `dnssec`                        | Validation, trust anchors, NSEC/NSEC3 denial proofs   |
 | `server`                        | UDP/TCP/UDS/D-Bus listeners, shared state, query handler pipeline |
@@ -363,8 +369,8 @@ recursion guard, `DNSEC_NSS_FALLBACK=system`).
 - `getaddrinfo` integration requires `nsswitch.conf` and the NSS library in
   the multiarch libdir (detected via `dpkg-architecture`).
 - The systemd unit applies hardening (`ProtectSystem=strict`,
-  `RuntimeDirectory=dnsec`, capability bounding) and runs as the `dnsec`
-  system user.
+  `RuntimeDirectory=dnsec`, capability bounding); OpenRC/runit/SysV service
+  scripts run the same binary as the `dnsec` system user.
 - The UDS lives under `/run/dnsec/`.
 - No Windows or macOS builds are provided or supported.
 

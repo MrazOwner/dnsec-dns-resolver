@@ -1,14 +1,23 @@
 #!/usr/bin/env bash
 #
 # dnsec install.sh — install/uninstall dnsec and fully replace other DNS
-# resolvers on a systemd Linux distro. Idempotent; --dry-run prints actions.
+# resolvers on Linux. Manages the service via systemd, OpenRC, runit or
+# SysV init (auto-detected, or forced with --init); "none" installs all
+# files but skips service management. Idempotent; --dry-run prints actions.
 #
+# Shared helpers live in packaging/lib/common.sh (logging, dry-run wrappers,
+# nsswitch/resolv.conf/package logic) and packaging/lib/init.sh (init
+# detection + per-init service install/enable/disable/verify/uninstall).
+# Service templates live under packaging/<init>/ and use @BIN@/@CONFIG@
+# placeholders that are patched to the installed paths at install time.
+
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 PREFIX="/usr/local"
 CONFIG_SRC=""
+INIT_OVERRIDE=""
 UNINSTALL=0
 DRY_RUN=0
 PURGE=0
@@ -16,40 +25,10 @@ WITH_DBUS=0
 NO_BUILD=0
 IMMUTABLE=0
 
-BIN_DIR="$PREFIX/bin"
-DNSEC_BIN="$BIN_DIR/dnsec"
-CONFIG_DST="/etc/dnsec/dnsec.json"
-UNIT_DST="/etc/systemd/system/dnsec.service"
-UNIT_TEMPLATE="$SCRIPT_DIR/packaging/systemd/dnsec.service"
-NSSWITCH="/etc/nsswitch.conf"
-NSSWITCH_BAK="/etc/nsswitch.conf.dnsec.bak"
-NM_CONF="/etc/NetworkManager/conf.d/90-dnsec.conf"
-RESOLV_CONF="/etc/resolv.conf"
-RESOLV_MARK="# managed by dnsec install.sh"
-RESOLV_BAK="/etc/resolv.conf.dnsec.bak"
-
-RESOLVER_UNITS=(
-  systemd-resolved.service
-  dnsmasq.service dnsmasq
-  unbound.service unbound
-  named.service bind9.service named-chroot.service
-  coredns.service pdns.service
-)
-
-UNIT_FILES=""
-
-if [[ -t 1 ]]; then
-  C_INFO=$'\033[1;34m'; C_WARN=$'\033[1;33m'; C_ERR=$'\033[1;31m'
-  C_OK=$'\033[1;32m';   C_DRY=$'\033[1;36m';  C_RST=$'\033[0m'
-else
-  C_INFO=""; C_WARN=""; C_ERR=""; C_OK=""; C_DRY=""; C_RST=""
-fi
-
-info() { printf '%s[info]%s %s\n'  "$C_INFO" "$C_RST" "$*"; }
-warn() { printf '%s[warn]%s %s\n'  "$C_WARN" "$C_RST" "$*" >&2; }
-err()  { printf '%s[err]%s %s\n'   "$C_ERR"  "$C_RST" "$*" >&2; }
-ok()   { printf '%s[ ok ]%s %s\n'  "$C_OK"   "$C_RST" "$*"; }
-dry()  { printf '%s[dry-run]%s would %s\n' "$C_DRY" "$C_RST" "$*"; }
+# shellcheck source=packaging/lib/common.sh
+source "$SCRIPT_DIR/packaging/lib/common.sh"
+# shellcheck source=packaging/lib/init.sh
+source "$SCRIPT_DIR/packaging/lib/init.sh"
 
 usage() {
   cat <<EOF
@@ -58,6 +37,11 @@ Usage: sudo ./install.sh [options]
 Options:
   --config <path>   Source config (default: $SCRIPT_DIR/dnsec.json)
   --prefix <dir>    Install prefix (default: /usr/local; binary -> \$prefix/bin/dnsec)
+  --init <init>     Init system to manage: systemd|openrc|runit|sysv|none
+                    (default: auto-detect via /proc/1/comm and tool
+                    availability; "none" installs files but skips service
+                    management — resolv.conf/nsswitch/binary/NSS lib are
+                    still written)
   --uninstall       Remove dnsec and restore system resolver settings
   --dry-run         Print planned actions, execute nothing
   --purge           Also remove resolver packages via the detected package manager
@@ -75,6 +59,7 @@ while (( $# )); do
   case "$1" in
     --config)    CONFIG_SRC="${2:?--config requires a path}"; shift 2 ;;
     --prefix)    PREFIX="${2:?--prefix requires a directory}"; shift 2 ;;
+    --init)      INIT_OVERRIDE="${2:?--init requires systemd|openrc|runit|sysv|none}"; shift 2 ;;
     --uninstall) UNINSTALL=1; shift ;;
     --dry-run)   DRY_RUN=1; shift ;;
     --purge)     PURGE=1; shift ;;
@@ -88,6 +73,9 @@ done
 
 [[ -z "$CONFIG_SRC" ]] && CONFIG_SRC="$SCRIPT_DIR/dnsec.json"
 
+# --prefix may have changed; re-derive PREFIX-dependent paths.
+derive_prefix_paths
+
 if (( ! DRY_RUN )) && (( EUID != 0 )); then
   if [[ -n "${SUDO:-}" ]]; then
     warn "SUDO override set; running as uid $EUID (not root)"
@@ -97,111 +85,26 @@ if (( ! DRY_RUN )) && (( EUID != 0 )); then
   fi
 fi
 
-have() { command -v "$1" >/dev/null 2>&1; }
-
-find_cargo() {
-  if have cargo; then command -v cargo; return 0; fi
-  if [[ -x "$HOME/.cargo/bin/cargo" ]]; then echo "$HOME/.cargo/bin/cargo"; return 0; fi
-  return 1
-}
-
-detect_pkg() {
-  if have apt-get; then echo apt
-  elif have dnf; then echo dnf
-  elif have pacman; then echo pacman
-  elif have zypper; then echo zypper
-  elif have apk; then echo apk
-  else echo none
+# Resolve the init system: explicit --init wins, else auto-detect.
+if [[ -n "$INIT_OVERRIDE" ]]; then
+  if ! valid_init "$INIT_OVERRIDE"; then
+    err "invalid --init value: $INIT_OVERRIDE (expected systemd|openrc|runit|sysv|none)"
+    exit 1
   fi
-}
+  INIT="$INIT_OVERRIDE"
+else
+  INIT="$(detect_init)"
+fi
+info "init system: $INIT"
 
-detect_libdir() {
-  local trip=""
-  if have dpkg-architecture; then
-    trip="$(dpkg-architecture -qDEB_HOST_MULTIARCH 2>/dev/null || true)"
-  fi
-  if [[ -n "$trip" ]]; then echo "/usr/lib/$trip"; return 0; fi
-  if [[ -d /usr/lib64 ]]; then echo /usr/lib64; return 0; fi
-  echo /usr/lib
-}
-
-run_cmd() {
-  if (( DRY_RUN )); then dry "run: $*"; return 0; fi
-  "$@"
-}
-
-run_in_src() {
-  if (( DRY_RUN )); then dry "run: (cd $SCRIPT_DIR && $*)"; return 0; fi
-  ( cd "$SCRIPT_DIR" && "$@" )
-}
-
-write_file() {
-  local path="$1" content="$2"
-  if (( DRY_RUN )); then dry "write $path"; return 0; fi
-  mkdir -p "$(dirname "$path")"
-  printf '%s\n' "$content" > "$path"
-  ok "wrote $path"
-}
-
-copy_file() {
-  local src="$1" dst="$2" mode="${3:-0644}"
-  if [[ ! -e "$src" ]]; then err "missing source file: $src"; return 1; fi
-  if (( DRY_RUN )); then dry "copy $src -> $dst (mode $mode)"; return 0; fi
-  if [[ -e "$dst" ]] && cmp -s "$src" "$dst"; then
-    ok "unchanged: $dst"
-    return 0
-  fi
-  mkdir -p "$(dirname "$dst")"
-  install -m "$mode" "$src" "$dst"
-  ok "installed $dst"
-}
-
-rm_path() {
-  local path="$1"
-  if (( DRY_RUN )); then dry "remove $path"; return 0; fi
-  if [[ -e "$path" || -L "$path" ]]; then
-    rm -rf "$path"
-    ok "removed $path"
-  else
-    info "already absent: $path"
-  fi
-}
-
-make_symlink() {
-  local target="$1" link="$2"
-  if (( DRY_RUN )); then dry "symlink $link -> $target"; return 0; fi
-  ln -sfn "$target" "$link"
-  ok "symlinked $link -> $target"
-}
-
-sc() {
-  if (( DRY_RUN )); then dry "systemctl $*"; return 0; fi
-  if ! have systemctl; then
-    warn "systemctl not available; skipped: systemctl $*"
-    return 0
-  fi
-  systemctl "$@"
-}
-
-sc_active() {
-  have systemctl || return 1
-  systemctl is-active --quiet "$1"
-}
-
-load_unit_files() {
-  UNIT_FILES=""
-  if have systemctl; then
-    UNIT_FILES="$(systemctl list-unit-files --no-pager 2>/dev/null | awk '{print $1}' | sort -u)" || UNIT_FILES=""
-  fi
-}
-
-unit_exists() {
-  local u="$1"
-  if [[ -z "$UNIT_FILES" ]]; then
-    (( DRY_RUN )) && return 0
-    return 1
-  fi
-  grep -qxF "$u" <<< "$UNIT_FILES" || grep -qxF "$u.service" <<< "$UNIT_FILES"
+service_target_desc() {
+  case "$INIT" in
+    systemd) echo "$UNIT_DST" ;;
+    openrc)  echo "$OPENRC_DST" ;;
+    sysv)    echo "$SYSV_DST" ;;
+    runit)   echo "$RUNIT_RUN_DST (+ symlink $RUNIT_SERVICE_LINK)" ;;
+    none)    echo "not managed (init=none)" ;;
+  esac
 }
 
 do_build() {
@@ -244,196 +147,6 @@ find_nss_lib() {
   return 1
 }
 
-disable_resolvers() {
-  load_unit_files
-  local u
-  for u in "${RESOLVER_UNITS[@]}"; do
-    if unit_exists "$u"; then
-      sc disable --now "$u" || true
-      sc mask "$u"
-    else
-      info "unit not present, skipping: $u"
-    fi
-  done
-
-  local p
-  for p in dnsmasq unbound named bind9; do
-    if (( DRY_RUN )); then
-      dry "pkill stray daemon: $p"
-      continue
-    fi
-    if have pkill; then
-      pkill -x "$p" 2>/dev/null || true
-    fi
-  done
-
-  write_file "$NM_CONF" "[main]
-dns=none
-rc-manager=unmanaged"
-  if sc_active NetworkManager; then
-    sc restart NetworkManager
-  else
-    info "NetworkManager not active; no restart needed"
-  fi
-
-  if have resolvconf; then
-    warn "resolvconf binary detected — Debian resolvconf may overwrite $RESOLV_CONF"
-    (( PURGE )) && warn "--purge will remove the resolvconf package"
-  fi
-
-  if (( PURGE )); then
-    purge_packages
-  fi
-}
-
-pkg_installed() {
-  local mgr="$1" pkg="$2"
-  case "$mgr" in
-    apt)
-      local st
-      st="$(dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null || true)"
-      grep -q '^install ok installed' <<< "$st"
-      ;;
-    dnf|zypper) rpm -q "$pkg" >/dev/null 2>&1 ;;
-    pacman) pacman -Qi "$pkg" >/dev/null 2>&1 ;;
-    apk)    apk info -e "$pkg" >/dev/null 2>&1 ;;
-    *)      return 1 ;;
-  esac
-}
-
-purge_packages() {
-  local mgr; mgr="$(detect_pkg)"
-  local pkgs=() installed=() p
-  case "$mgr" in
-    apt)    pkgs=(dnsmasq unbound bind9 resolvconf) ;;
-    dnf)    pkgs=(dnsmasq unbound bind) ;;
-    pacman) pkgs=(dnsmasq unbound bind) ;;
-    zypper) pkgs=(dnsmasq unbound bind) ;;
-    apk)    pkgs=(dnsmasq unbound bind) ;;
-    *)
-      warn "no supported package manager detected; skipping package purge"
-      return 0
-      ;;
-  esac
-  for p in "${pkgs[@]}"; do
-    pkg_installed "$mgr" "$p" && installed+=("$p")
-  done
-  if (( ${#installed[@]} == 0 )); then
-    info "no resolver packages installed; nothing to purge"
-    return 0
-  fi
-  info "purging packages ($mgr): ${installed[*]}"
-  case "$mgr" in
-    apt)    run_cmd apt-get purge -y "${installed[@]}" ;;
-    dnf)    run_cmd dnf -y remove "${installed[@]}" ;;
-    pacman) run_cmd pacman -Rns --noconfirm "${installed[@]}" ;;
-    zypper) run_cmd zypper --non-interactive remove "${installed[@]}" ;;
-    apk)    run_cmd apk del "${installed[@]}" ;;
-  esac
-}
-
-write_resolv_conf() {
-  # timeout:1 attempts:2 -> worst-case stall ~3s per lookup if the dnsec
-  # daemon dies (nameserver points at 127.0.0.1, i.e. dnsec itself). The
-  # higher timeout:2 attempts:3 would stall ~12s. Daemon-down coverage comes
-  # from the NSS fallback env DNSEC_NSS_FALLBACK=system set in dnsec.service.
-  local content="$RESOLV_MARK
-nameserver 127.0.0.1
-nameserver ::1
-options timeout:1 attempts:2"
-
-  if [[ -L "$RESOLV_CONF" ]]; then
-    if (( DRY_RUN )); then
-      dry "remove symlink $RESOLV_CONF -> $(readlink "$RESOLV_CONF" 2>/dev/null || echo '?')"
-    else
-      rm -f "$RESOLV_CONF"
-      ok "removed symlink $RESOLV_CONF"
-    fi
-  fi
-  if [[ -f "$RESOLV_CONF" ]] && grep -qF "$RESOLV_MARK" "$RESOLV_CONF" 2>/dev/null \
-     && [[ "$(cat "$RESOLV_CONF")" == "$content" ]]; then
-    ok "$RESOLV_CONF already managed by dnsec"
-  else
-    if [[ -f "$RESOLV_CONF" ]] && [[ ! -f "$RESOLV_BAK" ]]; then
-      if (( DRY_RUN )); then
-        dry "backup $RESOLV_CONF -> $RESOLV_BAK"
-      else
-        cp -p "$RESOLV_CONF" "$RESOLV_BAK" || true
-        ok "backed up $RESOLV_CONF -> $RESOLV_BAK"
-      fi
-    fi
-    if have chattr && [[ -f "$RESOLV_CONF" ]]; then
-      (( DRY_RUN )) || chattr -i "$RESOLV_CONF" 2>/dev/null || true
-    fi
-    write_file "$RESOLV_CONF" "$content"
-  fi
-
-  if (( IMMUTABLE )); then
-    if have chattr; then
-      if (( DRY_RUN )); then dry "chattr +i $RESOLV_CONF"; else chattr +i "$RESOLV_CONF"; fi
-      ok "immutable flag set on $RESOLV_CONF"
-    else
-      warn "chattr not available; cannot set immutable flag"
-    fi
-  fi
-}
-
-update_nsswitch() {
-  if [[ ! -f "$NSSWITCH" ]]; then
-    err "$NSSWITCH not found; cannot configure NSS"
-    return 1
-  fi
-
-  if (( DRY_RUN )); then
-    dry "backup $NSSWITCH -> $NSSWITCH_BAK (once)"
-    dry "rewrite hosts: line to 'dnsec[!UNAVAIL=return] files dns' (indented + duplicate hosts: lines handled)"
-    return 0
-  fi
-
-  if [[ ! -e "$NSSWITCH_BAK" ]]; then
-    cp -p "$NSSWITCH" "$NSSWITCH_BAK"
-    ok "backed up $NSSWITCH -> $NSSWITCH_BAK"
-  else
-    info "backup already exists: $NSSWITCH_BAK"
-  fi
-
-  local hosts_line n_hosts
-  n_hosts="$(grep -cE '^[[:space:]]*hosts:' "$NSSWITCH" || true)"
-  if (( n_hosts > 1 )); then
-    awk '{ if ($0 ~ /^[[:space:]]*hosts:/ && h++) next; print }' \
-      "$NSSWITCH" > "$NSSWITCH.dnsec.tmp"
-    mv "$NSSWITCH.dnsec.tmp" "$NSSWITCH"
-    ok "deduplicated hosts: lines ($n_hosts found, kept first)"
-  fi
-
-  # [!UNAVAIL=return] makes glibc fall through to files/dns when the dnsec
-  # NSS module or the daemon is unavailable instead of hard-failing.
-  hosts_line="$(grep -E '^[[:space:]]*hosts:' "$NSSWITCH" || true)"
-  if [[ -z "$hosts_line" ]]; then
-    printf 'hosts: dnsec[!UNAVAIL=return] files dns\n' >> "$NSSWITCH"
-    ok "appended hosts: line"
-  elif grep -qw resolve <<< "$hosts_line"; then
-    sed -i '/^[[:space:]]*hosts:/ s/\bresolve\b/dnsec[!UNAVAIL=return]/' "$NSSWITCH"
-    ok "replaced 'resolve' with 'dnsec[!UNAVAIL=return]' in hosts: line"
-  elif grep -qw dnsec <<< "$hosts_line"; then
-    if ! grep -q 'dnsec\[!UNAVAIL=return\]' <<< "$hosts_line"; then
-      sed -i '/^[[:space:]]*hosts:/ s/\bdnsec\b/dnsec[!UNAVAIL=return]/' "$NSSWITCH"
-      ok "upgraded dnsec entry to 'dnsec[!UNAVAIL=return]'"
-    else
-      ok "hosts: line already uses dnsec[!UNAVAIL=return]"
-    fi
-  else
-    sed -i '0,/^[[:space:]]*hosts:/ s|^[[:space:]]*hosts:[[:space:]]*|&dnsec[!UNAVAIL=return] |' "$NSSWITCH"
-    ok "inserted 'dnsec[!UNAVAIL=return]' after hosts:"
-  fi
-
-  if ! grep -qE '^[[:space:]]*hosts:.*dnsec' "$NSSWITCH"; then
-    err "failed to configure hosts: line in $NSSWITCH"
-    return 1
-  fi
-  info "hosts: $(grep -E '^[[:space:]]*hosts:' "$NSSWITCH")"
-}
-
 create_dnsec_user() {
   if id -u dnsec >/dev/null 2>&1; then
     ok "system user dnsec already exists"
@@ -471,6 +184,7 @@ install_binary() {
   fi
 }
 
+# systemd unit: keep the original template patching + ExecStart verification.
 install_unit() {
   if [[ ! -f "$UNIT_TEMPLATE" ]]; then
     err "unit template missing: $UNIT_TEMPLATE"
@@ -552,14 +266,15 @@ SystemdService=dnsec.service"
 </busconfig>'
 }
 
-enable_service() {
-  sc daemon-reload
-  sc enable --now dnsec
-}
-
 verify_install() {
   if (( DRY_RUN )); then
-    dry "wait ~2s then: systemctl is-active dnsec"
+    case "$INIT" in
+      systemd) dry "wait ~2s then: systemctl is-active dnsec" ;;
+      openrc)  dry "wait ~2s then: rc-service dnsec status" ;;
+      runit)   dry "wait ~2s then: sv status dnsec" ;;
+      sysv)    dry "wait ~2s then: service dnsec status" ;;
+      none)    dry "wait ~2s then: skip service state check (init=none)" ;;
+    esac
     dry "run: $DNSEC_BIN query example.com A"
     dry "run: dig @127.0.0.1 example.com A (if dig present)"
     dry "run: $DNSEC_BIN stats"
@@ -569,19 +284,12 @@ verify_install() {
   sleep 2
   local failed=0
 
-  if have systemctl; then
-    if systemctl is-active --quiet dnsec; then
-      ok "dnsec service is active"
-    else
-      err "dnsec service is NOT active"
-      failed=1
-    fi
-  else
-    warn "systemctl not available; skipping service state check"
-  fi
+  service_active_check || failed=1
 
   if "$DNSEC_BIN" query example.com A; then
     ok "query example.com A succeeded"
+  elif [[ "$INIT" == "none" ]]; then
+    warn "query failed (expected: init=none does not start the daemon)"
   else
     err "query via daemon failed (is the daemon running?)"
     failed=1
@@ -594,7 +302,7 @@ verify_install() {
   "$DNSEC_BIN" stats || warn "stats unavailable (daemon not answering UDS?)"
 
   if (( failed )); then
-    if have journalctl; then
+    if [[ "$INIT" == "systemd" ]] && have journalctl; then
       err "recent dnsec logs:"
       journalctl -u dnsec -n 20 --no-pager || true
     fi
@@ -605,12 +313,9 @@ verify_install() {
 }
 
 do_uninstall() {
-  info "uninstalling dnsec"
+  info "uninstalling dnsec (init: $INIT)"
 
-  sc stop dnsec || true
-  sc disable dnsec || true
-  rm_path "$UNIT_DST"
-  sc daemon-reload
+  uninstall_service
 
   rm_path "$DNSEC_BIN"
   rm_path "/etc/dnsec"
@@ -634,20 +339,13 @@ do_uninstall() {
     warn "no nsswitch backup found; leaving $NSSWITCH as-is"
   fi
 
-  load_unit_files
-  if unit_exists systemd-resolved.service; then
-    sc unmask systemd-resolved.service || true
-    sc enable --now systemd-resolved.service || true
-    (( DRY_RUN )) || ok "systemd-resolved re-enabled"
-  else
-    info "systemd-resolved unit not present"
-  fi
+  reenable_systemd_resolved
 
   if [[ -f "$RESOLV_CONF" ]] && grep -qF "$RESOLV_MARK" "$RESOLV_CONF" 2>/dev/null; then
     if (( ! DRY_RUN )) && have chattr; then
       chattr -i "$RESOLV_CONF" 2>/dev/null || true
     fi
-    if sc_active systemd-resolved; then
+    if [[ "$INIT" == "systemd" ]] && sc_active systemd-resolved; then
       make_symlink "../run/systemd/resolve/stub-resolv.conf" "$RESOLV_CONF"
     elif [[ -f "$RESOLV_BAK" ]]; then
       if (( DRY_RUN )); then
@@ -658,7 +356,7 @@ do_uninstall() {
         ok "restored $RESOLV_CONF from pre-install backup"
       fi
     else
-      warn "systemd-resolved not active and no $RESOLV_BAK backup found"
+      warn "no $RESOLV_BAK backup found and no managed resolver to hand back to"
       write_file "$RESOLV_CONF" "# neutral stub written by dnsec uninstall — point this at your resolver
 nameserver 127.0.0.1"
       warn "wrote neutral nameserver 127.0.0.1 stub; edit $RESOLV_CONF if wrong"
@@ -668,8 +366,8 @@ nameserver 127.0.0.1"
   fi
 
   rm_path "$NM_CONF"
-  if sc_active NetworkManager; then
-    sc restart NetworkManager
+  if nm_active; then
+    restart_nm
   fi
 
   if (( PURGE )); then
@@ -689,7 +387,7 @@ do_install() {
   create_dnsec_user
   install_binary || exit 1
   copy_file "$CONFIG_SRC" "$CONFIG_DST" 0644
-  install_unit || exit 1
+  install_service || exit 1
   install_nss_lib || exit 1
   if (( WITH_DBUS )); then
     install_dbus
@@ -700,7 +398,7 @@ do_install() {
   ok "dnsec installation complete"
   info "binary:   $DNSEC_BIN"
   info "config:   $CONFIG_DST"
-  info "unit:     $UNIT_DST"
+  info "service:  $(service_target_desc)"
   info "resolver: $RESOLV_CONF -> 127.0.0.1/::1"
 }
 

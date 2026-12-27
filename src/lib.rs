@@ -37,8 +37,8 @@ pub use metrics::{Metrics, Snapshot};
 pub use ratelimit::{Bucket, RateLimiter};
 pub use server::{ClientInfo, HandlerError, Server, State, Transport};
 pub use transport::{
-    AnyTransport, DnsTransport, DohTransport, DotTransport, TcpTransport, TransportError,
-    UdpTransport,
+    AnyTransport, DnsTransport, DohTransport, DoqTransport, DotTransport, TcpTransport,
+    TransportError, UdpTransport,
 };
 pub use upstream::{
     Health, ManagerOptions, Picker, SelectionStrategy, Upstream, UpstreamError, UpstreamManager,

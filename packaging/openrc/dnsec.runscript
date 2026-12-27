@@ -1,0 +1,28 @@
+#!/sbin/openrc-run
+# shellcheck shell=sh
+# shellcheck disable=SC2034
+# dnsec DNS resolver — OpenRC service script (installed by install.sh).
+# Paths below are patched at install time (@BIN@ / @CONFIG@ placeholders).
+
+description="dnsec DNS resolver with DNSSEC validation, caching and blocking"
+command="@BIN@"
+command_args="run --config @CONFIG@"
+command_user="dnsec:dnsec"
+pidfile="/run/dnsec.pid"
+retry=6
+
+depend() {
+	need net
+	use net
+}
+
+start_pre() {
+	# NSS module policy when the resolver cannot answer: defer to the
+	# system resolver instead of failing name resolution for the host.
+	export DNSEC_NSS_FALLBACK=system
+	checkpath --directory --owner dnsec:dnsec --mode 0755 /run/dnsec
+}
+
+stop_post() {
+	rm -f /run/dnsec.pid
+}

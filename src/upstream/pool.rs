@@ -1,4 +1,5 @@
-//! Keep-alive connection pooling for the stream transports (TCP, DoT, DoH).
+//! Keep-alive connection pooling for the stream transports (TCP, DoT,
+//! DoH, DoQ).
 //!
 //! Idle connections are stored LIFO and expire after `idle_timeout`; the
 //! pool never exceeds `max_idle` entries. UDP is connectionless and does
@@ -10,7 +11,7 @@ use tracing::{debug, trace};
 
 use crate::config::validate::Endpoint;
 use crate::transport::DnsTransport;
-use crate::transport::{DohTransport, DotTransport, TcpTransport, TransportError};
+use crate::transport::{DohTransport, DoqTransport, DotTransport, TcpTransport, TransportError};
 
 /// Tuning knobs for a [`ConnectionPool`].
 #[derive(Debug, Clone)]
@@ -36,6 +37,7 @@ pub enum PooledConn {
     Tcp(TcpTransport),
     Dot(Box<DotTransport>),
     Doh(DohTransport),
+    Doq(Box<DoqTransport>),
 }
 
 impl PooledConn {
@@ -61,6 +63,9 @@ impl PooledConn {
                 pin.map(|p| p.to_vec()),
                 timeout,
             ))),
+            crate::config::validate::Protocol::Quic => Ok(PooledConn::Doq(Box::new(
+                DoqTransport::connect(&endpoint.host, endpoint.port, pin, timeout).await?,
+            ))),
             other => Err(TransportError::Unsupported(format!(
                 "connection pooling does not support protocol '{}'",
                 other.as_str()
@@ -75,6 +80,7 @@ impl PooledConn {
             PooledConn::Dot(t) => t.query(wire).await,
             // DoH lazily establishes its TLS session on first use.
             PooledConn::Doh(t) => t.query(wire).await,
+            PooledConn::Doq(t) => t.query(wire).await,
         }
     }
 
@@ -84,6 +90,7 @@ impl PooledConn {
             PooledConn::Tcp(_) => "tcp",
             PooledConn::Dot(_) => "tls",
             PooledConn::Doh(_) => "https",
+            PooledConn::Doq(_) => "quic",
         }
     }
 
@@ -93,6 +100,7 @@ impl PooledConn {
         match self {
             PooledConn::Tcp(_) | PooledConn::Dot(_) => true,
             PooledConn::Doh(t) => t.has_connection(),
+            PooledConn::Doq(t) => t.has_connection(),
         }
     }
 }
@@ -265,6 +273,41 @@ mod tests {
             .unwrap();
         assert_eq!(addr.port(), 53);
         assert!(addr.ip().is_loopback());
+    }
+
+    #[tokio::test]
+    async fn doq_pool_dispatch_via_local_server() {
+        use crate::transport::doq::{test_server, DoqTransport};
+        let (addr, server) = test_server::spawn(&[b"doq"], true);
+
+        // Direct construction with a config trusting the test certificate:
+        // PooledConn::Doq::query must round-trip over the local server.
+        let mut conn = PooledConn::Doq(Box::new(
+            DoqTransport::new(
+                "127.0.0.1".into(),
+                addr.port(),
+                None,
+                Duration::from_secs(2),
+            )
+            .with_client_config(test_server::client_config(&["doq"])),
+        ));
+        assert_eq!(conn.kind(), "quic");
+        assert!(!conn.is_established(), "lazy until the first query");
+        let query = vec![0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        let response = conn.query(&query).await.unwrap();
+        assert_eq!(response, test_server::canned_response(&query));
+        assert!(conn.is_established());
+
+        // Protocol::Quic dispatch: PooledConn::connect must reach the DoQ
+        // handshake (Quic error on the untrusted self-signed cert) instead
+        // of the old Unsupported arm.
+        let endpoint = Endpoint::parse(&format!("quic://127.0.0.1:{}", addr.port())).unwrap();
+        let result = PooledConn::connect(&endpoint, None, Duration::from_secs(2)).await;
+        assert!(
+            matches!(result, Err(TransportError::Quic(_))),
+            "expected Quic dispatch, got {result:?}"
+        );
+        server.abort();
     }
 
     #[tokio::test]

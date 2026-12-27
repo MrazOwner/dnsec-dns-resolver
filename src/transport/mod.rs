@@ -5,16 +5,19 @@
 //! - [`TcpTransport`]: RFC 7766 TCP with 2-byte length-prefix framing.
 //! - [`DotTransport`]: DNS over TLS (RFC 7858), default port 853.
 //! - [`DohTransport`]: DNS over HTTPS (RFC 8484) via HTTP/1.1 POST.
+//! - [`DoqTransport`]: DNS over QUIC (RFC 9250), default port 853.
 //!
 //! Every transport implements [`DnsTransport`]; [`AnyTransport`] is the
 //! enum-based wrapper used for dynamic dispatch by the upstream layer.
 
 pub mod doh;
+pub mod doq;
 pub mod dot;
 pub mod tcp;
 pub mod udp;
 
 pub use doh::DohTransport;
+pub use doq::DoqTransport;
 pub use dot::DotTransport;
 pub use tcp::TcpTransport;
 pub use udp::UdpTransport;
@@ -62,6 +65,9 @@ pub enum TransportError {
 
     #[error("http/2 protocol error: {0}")]
     Http2(String),
+
+    #[error("quic error: {0}")]
+    Quic(String),
 }
 
 /// Uniform interface implemented by every upstream transport.
@@ -88,6 +94,7 @@ pub enum AnyTransport {
     Tcp(TcpTransport),
     Dot(Box<DotTransport>),
     Doh(DohTransport),
+    Doq(DoqTransport),
 }
 
 impl AnyTransport {
@@ -97,16 +104,18 @@ impl AnyTransport {
             AnyTransport::Tcp(t) => t.query(wire).await,
             AnyTransport::Dot(t) => t.query(wire).await,
             AnyTransport::Doh(t) => t.query(wire).await,
+            AnyTransport::Doq(t) => t.query(wire).await,
         }
     }
 
-    /// Transport kind name: `udp`, `tcp`, `tls` or `https`.
+    /// Transport kind name: `udp`, `tcp`, `tls`, `https` or `quic`.
     pub fn kind(&self) -> &'static str {
         match self {
             AnyTransport::Udp(_) => "udp",
             AnyTransport::Tcp(_) => "tcp",
             AnyTransport::Dot(_) => "tls",
             AnyTransport::Doh(_) => "https",
+            AnyTransport::Doq(_) => "quic",
         }
     }
 }
@@ -122,6 +131,7 @@ impl DnsTransport for AnyTransport {
             AnyTransport::Tcp(t) => t.description(),
             AnyTransport::Dot(t) => t.description(),
             AnyTransport::Doh(t) => t.description(),
+            AnyTransport::Doq(t) => t.description(),
         }
     }
 }
